@@ -155,7 +155,7 @@ loadDB();
     "marcao.docriativo@gmail.com": { s: "expired", e: "2026-05-13T22:12:58.000Z" },
     "projects@veen.studio": { s: "expired", e: "2026-05-13T10:40:35.000Z" },
     "zaltcompanydigital@gmail.com": { s: "expired", e: "2026-05-13T07:17:53.000Z" },
-    "xpdroid100@gmail.com": { s: "expired", e: "2026-05-13T06:21:50.000Z" },
+    "xpdroid100@gmail.com": { s: "active", e: "2027-01-26T23:59:59.000Z" },
     "owilsondesigner@gmail.com": { s: "expired", e: "2026-05-12T23:08:58.000Z" },
     "well@ldmedia.com.br": { s: "expired", e: "2026-05-12T22:57:37.000Z" },
     "omatheusbarroso@gmail.com": { s: "expired", e: "2026-05-12T21:19:05.000Z" },
@@ -186,6 +186,10 @@ loadDB();
   const now = new Date().toISOString();
   for (const [email, data] of Object.entries(csvData)) {
     const existing = usersDB[email];
+    // Nunca rebaixa/encurta quem esta ativo com prazo maior que o do CSV (extensoes manuais)
+    if (existing && existing.status === 'active' && existing.expiresAt &&
+        new Date(existing.expiresAt) > new Date() &&
+        (!data.e || new Date(existing.expiresAt) >= new Date(data.e))) continue;
     // Só migra se o usuário existe no DB e não tem expiresAt, OU se o status mudou
     if (existing && (!existing.expiresAt || existing.status !== data.s)) {
       existing.status = data.s;
@@ -409,7 +413,9 @@ async function rebuildFromKiwify({ days = 400 } = {}) {
     for (const sale of paid) {
       const email = (sale.customer?.email || '').trim().toLowerCase();
       if (!email) continue;
-      const expiresAt = expiresFromSale(sale);
+      let expiresAt = expiresFromSale(sale);
+      const prevExp = usersDB[email]?.expiresAt;
+      if (prevExp && new Date(prevExp) > new Date(expiresAt)) expiresAt = prevExp;   // nao encurta extensao manual
       const isActive = new Date(expiresAt) > now;
       // vitalício no DB não é rebaixado
       if (usersDB[email]?.expiresAt === '2099-12-31T23:59:59.000Z') { summary.active++; continue; }
@@ -667,6 +673,31 @@ app.post('/admin/set-status', (req, res) => {
 
   setUser(email, status, '', status === 'active');
   res.json({ ok: true, email, status });
+});
+
+// Estende o acesso de um email por X dias (padrao 30), a partir do vencimento atual ou de hoje.
+app.post('/admin/extend', (req, res) => {
+  if (!API_SECRET || req.headers['x-api-secret'] !== API_SECRET) {
+    return res.status(401).json({ error: 'Nao autorizado' });
+  }
+  const { email } = req.body || {};
+  const days = parseInt((req.body || {}).days) || 30;
+  if (!email) return res.status(400).json({ error: 'email e obrigatorio' });
+  const key = email.trim().toLowerCase();
+  const existing = usersDB[key] || {};
+  const now = new Date();
+  const cur = existing.expiresAt ? new Date(existing.expiresAt) : null;
+  const base = cur && cur > now ? cur : now;
+  base.setDate(base.getDate() + days);
+  usersDB[key] = {
+    status: 'active',
+    customerName: existing.customerName || '',
+    updatedAt: now.toISOString(),
+    expiresAt: base.toISOString(),
+  };
+  saveDB();
+  console.log(`[ADMIN] ${key} +${days} dias -> ${base.toISOString()}`);
+  res.json({ ok: true, email: key, status: 'active', expiresAt: base.toISOString() });
 });
 
 // Reconstrói o banco inteiro a partir da Kiwify. Use depois de qualquer wipe.
