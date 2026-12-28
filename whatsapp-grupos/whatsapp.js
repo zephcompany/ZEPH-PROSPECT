@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import makeWASocket, { Browsers, DisconnectReason, useMultiFileAuthState } from 'baileys';
+import makeWASocket, { Browsers, DisconnectReason, fetchLatestWaWebVersion, useMultiFileAuthState } from 'baileys';
 import pino from 'pino';
 import { pessoaDe } from './lista.js';
 
@@ -13,10 +13,18 @@ export class WhatsApp {
     this.fila = Promise.resolve();
   }
 
-  async iniciar() {
+  iniciar() {
+    return this.#abrir().catch(err => {
+      console.error('[WPP] Falha ao iniciar:', err.message);
+      this.#reiniciar(30_000);
+    });
+  }
+
+  async #abrir() {
     const { state, saveCreds } = await useMultiFileAuthState(this.pastaSessao);
     const sock = makeWASocket({
       auth: state,
+      ...(this.versao && { version: this.versao }),
       logger: pino({ level: 'silent' }),
       browser: Browsers.ubuntu('Chrome'),
       markOnlineOnConnect: false, // o celular continua recebendo notificações
@@ -91,6 +99,10 @@ export class WhatsApp {
       }
       this.status = 'conectando';
       if (codigo === DisconnectReason.loggedOut) fs.rmSync(this.pastaSessao, { recursive: true, force: true });
+      // 405: o WhatsApp recusou a versão embutida na biblioteca; busca a atual e tenta de novo.
+      if (codigo === 405) {
+        fetchLatestWaWebVersion().then(r => { if (r.isLatest) this.versao = r.version; }).catch(() => {});
+      }
       // Depois de ler o QR o WhatsApp sempre pede um reinício imediato.
       const espera = codigo === DisconnectReason.restartRequired ? 0 : Math.min(60_000, 2_000 * 2 ** this.tentativas++);
       this.#reiniciar(espera);
@@ -98,9 +110,6 @@ export class WhatsApp {
   }
 
   #reiniciar(espera) {
-    setTimeout(() => this.iniciar().catch(err => {
-      console.error('[WPP] Falha ao iniciar:', err.message);
-      this.#reiniciar(30_000);
-    }), espera);
+    setTimeout(() => this.iniciar(), espera);
   }
 }

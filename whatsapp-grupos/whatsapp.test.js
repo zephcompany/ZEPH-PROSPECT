@@ -11,8 +11,9 @@ let sockets = [];
 let membros = [{ id: '1@lid', phoneNumber: '5511900000001@s.whatsapp.net' }];
 
 mock.module('baileys', {
-  defaultExport: () => {
+  defaultExport: opcoes => {
     const sock = {
+      opcoes,
       ev: new EventEmitter(),
       groupFetchAllParticipating: async () => ({ [G]: { id: G, subject: 'Grupo', participants: membros } }),
       signalRepository: { lidMapping: { getPNForLID: async lid => (lid === '3@lid' ? '5511900000003:0@s.whatsapp.net' : null) } }
@@ -23,6 +24,7 @@ mock.module('baileys', {
   namedExports: {
     Browsers: { ubuntu: () => [] },
     DisconnectReason,
+    fetchLatestWaWebVersion: async () => ({ version: [2, 3000, 1], isLatest: true }),
     useMultiFileAuthState: async () => ({ state: {}, saveCreds() {} })
   }
 });
@@ -69,4 +71,14 @@ test('reconecta quando deve e para quando outra sessão assume', async () => {
   await new Promise(r => setTimeout(r, 50));
   assert.equal(sockets.length, 2);
   assert.equal(wpp.status, 'substituido');
+});
+
+test('versão recusada: reconecta com a versão atual do WhatsApp Web', async () => {
+  sockets = [];
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wpp-'));
+  const wpp = new WhatsApp(new Lista(path.join(dir, 'lista.json')), path.join(dir, 'sessao'));
+  await wpp.iniciar();
+  sockets[0].ev.emit('connection.update', fecha(405));
+  await new Promise(r => setTimeout(r, 2200));
+  assert.deepEqual(sockets[1].opcoes.version, [2, 3000, 1]);
 });

@@ -11,23 +11,31 @@ export function criarPainel({ lista, wpp, senha }) {
   app.disable('x-powered-by');
   app.get('/saude', (_req, res) => res.json({ ok: true, whatsapp: wpp.status }));
 
-  // Senha em tudo: a página mostra telefones e o QR dá acesso à conta.
+  // Com senha: publicado na internet. Sem senha: só este computador acessa (ver index.js),
+  // e o Host é conferido para outro site não ler a lista por um domínio apontado para cá.
   app.use((req, res, next) => {
+    res.set('Cache-Control', 'no-store');
+    if (!senha) {
+      return ['localhost', '127.0.0.1'].includes(req.hostname) ? next() : res.sendStatus(403);
+    }
     const [tipo, token = ''] = (req.headers.authorization || '').split(' ');
     const texto = Buffer.from(token, 'base64').toString();
     const enviada = texto.slice(texto.indexOf(':') + 1);
-    if (tipo === 'Basic' && timingSafeEqual(hash(enviada), hash(senha))) {
-      res.set('Cache-Control', 'no-store');
-      return next();
-    }
+    if (tipo === 'Basic' && timingSafeEqual(hash(enviada), hash(senha))) return next();
     res.set('WWW-Authenticate', 'Basic realm="Lista de grupos", charset="UTF-8"').status(401).send('Senha necessária');
   });
+
+  // Muda quando chega QR, grupo ou entrada nova; a página consulta e se atualiza.
+  const versao = () => hash(JSON.stringify([
+    wpp.status, wpp.qr, lista.entradas, Object.entries(lista.grupos).map(([id, g]) => [id, g.nome, g.monitorado])
+  ])).toString('hex');
+  app.get('/versao', (_req, res) => res.type('text').send(versao()));
 
   app.get('/', async (req, res, next) => {
     try {
       const grupo = typeof req.query.grupo === 'string' ? req.query.grupo : '';
       const qr = wpp.qr && await QRCode.toDataURL(wpp.qr, { width: 300, margin: 1 });
-      res.send(pagina({ lista, status: wpp.status, qr, grupo }));
+      res.send(pagina({ lista, status: wpp.status, qr, grupo, versao: versao() }));
     } catch (err) { next(err); }
   });
 
@@ -56,7 +64,7 @@ const STATUS = {
   'substituido': 'Sessão aberta em outro lugar: reinicie o serviço'
 };
 
-function pagina({ lista, status, qr, grupo }) {
+function pagina({ lista, status, qr, grupo, versao }) {
   const grupos = Object.entries(lista.grupos).sort((a, b) => a[1].nome.localeCompare(b[1].nome, 'pt-BR'));
   const linhas = lista.listar(grupo);
   const comRegistro = grupos.filter(([id, g]) => g.monitorado || lista.entradas.some(e => e.grupoId === id));
@@ -74,12 +82,11 @@ function pagina({ lista, status, qr, grupo }) {
 
   const escolha = grupos.length ? `
   <details class="painel" ${algumLigado ? '' : 'open'}>
-    <summary>Grupos monitorados <span>${grupos.filter(([, g]) => g.monitorado).length} de ${grupos.length}</span></summary>
+    <summary>Escolha o grupo para captar <span>${grupos.filter(([, g]) => g.monitorado).length} de ${grupos.length} captando</span></summary>
     <form method="post" action="/grupos">
       <div class="grupos">${grupos.map(([id, g]) => `
-        <label><input type="checkbox" name="grupo" value="${esc(id)}" ${g.monitorado ? 'checked' : ''}><span>${esc(g.nome)}</span></label>`).join('')}
+        <label><input type="checkbox" name="grupo" onchange="this.form.submit()" value="${esc(id)}" ${g.monitorado ? 'checked' : ''}><span>${esc(g.nome)}</span></label>`).join('')}
       </div>
-      <button class="botao">Salvar grupos</button>
     </form>
   </details>` : '';
 
@@ -89,7 +96,7 @@ function pagina({ lista, status, qr, grupo }) {
       <tbody>${linhas.map(l => `
         <tr><td>${l.numero ? esc(formatarNumero(l.numero)) : '<i>oculto pelo WhatsApp</i>'}</td><td>${esc(l.grupo)}</td><td>${formatarData(l.entrouEm)}${l.origem === 'recuperado' ? ' <small>recuperado</small>' : ''}</td><td>${formatarData(l.saiuEm) || '–'}</td></tr>`).join('')}
       </tbody></table></div>` : `
-    <p class="vazio">${algumLigado ? 'Ninguém entrou desde que o monitoramento foi ligado.' : 'Escolha pelo menos um grupo para começar a registrar as entradas.'}</p>`;
+    <p class="vazio">${algumLigado ? 'Captando. Quem entrar no grupo a partir de agora aparece aqui.' : 'Marque o grupo e a captação começa na hora.'}</p>`;
 
   return `<!doctype html>
 <html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -110,7 +117,7 @@ header{display:flex;justify-content:space-between;align-items:end;gap:24px;flex-
 .painel{background:var(--surface);border:1px solid var(--line);border-radius:20px;padding:28px 32px;margin-bottom:20px}
 .conectar{display:flex;justify-content:space-between;align-items:center;gap:40px} .conectar p{max-width:440px} .conectar img{border-radius:12px;max-width:100%;height:auto}
 summary{cursor:pointer;font-size:20px;letter-spacing:-.02em} summary span{color:var(--muted);font-size:16px;margin-left:8px}
-.grupos{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:4px 24px;margin:20px 0;max-height:360px;overflow:auto}
+.grupos{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:4px 24px;margin:20px 0 0;max-height:360px;overflow:auto}
 label{display:flex;gap:10px;align-items:center;padding:8px 0;min-width:0;overflow-wrap:anywhere} input{accent-color:var(--accent);width:18px;height:18px;flex:none}
 .botao,select{font:inherit;height:48px;border-radius:12px;padding:0 20px;border:1px solid var(--line);background:var(--surface);color:var(--text)}
 .botao{display:inline-flex;align-items:center;background:var(--accent);color:#fff;font-weight:600;text-decoration:none;cursor:pointer;transition:translate .7s var(--mola),background .5s}
@@ -137,7 +144,6 @@ ${conectar}${escolha}
 <script>
 const b=document.getElementById('copiar');
 b.onclick=async()=>{try{await navigator.clipboard.writeText(b.dataset.numeros);b.textContent='Números copiados'}catch{b.textContent='Não deu para copiar'}setTimeout(()=>b.textContent='Copiar números',2000)};
-// Recarrega sozinha (o QR expira), menos enquanto se escolhe grupos já conectado.
-setInterval(()=>{if(document.querySelector('.conectar')||!document.querySelector('details[open]'))location.reload()},${status === 'conectado' ? 30000 : 5000});
+setInterval(async()=>{try{const r=await fetch('/versao');if(r.ok&&await r.text()!=='${versao}')location.reload()}catch{}},2000);
 </script></body></html>`;
 }
