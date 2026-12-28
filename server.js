@@ -155,7 +155,7 @@ loadDB();
     "marcao.docriativo@gmail.com": { s: "expired", e: "2026-05-13T22:12:58.000Z" },
     "projects@veen.studio": { s: "expired", e: "2026-05-13T10:40:35.000Z" },
     "zaltcompanydigital@gmail.com": { s: "expired", e: "2026-05-13T07:17:53.000Z" },
-    "xpdroid100@gmail.com": { s: "expired", e: "2026-05-13T06:21:50.000Z" },
+    "xpdroid100@gmail.com": { s: "active", e: "2027-01-26T23:59:59.000Z" },
     "owilsondesigner@gmail.com": { s: "expired", e: "2026-05-12T23:08:58.000Z" },
     "well@ldmedia.com.br": { s: "expired", e: "2026-05-12T22:57:37.000Z" },
     "omatheusbarroso@gmail.com": { s: "expired", e: "2026-05-12T21:19:05.000Z" },
@@ -186,6 +186,10 @@ loadDB();
   const now = new Date().toISOString();
   for (const [email, data] of Object.entries(csvData)) {
     const existing = usersDB[email];
+    // Nunca rebaixa/encurta quem esta ativo com prazo maior que o do CSV (extensoes manuais)
+    if (existing && existing.status === 'active' && existing.expiresAt &&
+        new Date(existing.expiresAt) > new Date() &&
+        (!data.e || new Date(existing.expiresAt) >= new Date(data.e))) continue;
     // Só migra se o usuário existe no DB e não tem expiresAt, OU se o status mudou
     if (existing && (!existing.expiresAt || existing.status !== data.s)) {
       existing.status = data.s;
@@ -333,6 +337,135 @@ async function searchSales(token, email, status, startDate, endDate) {
   }
   return null;
 }
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  RESYNC EM MASSA: reconstrói o banco inteiro a partir da Kiwify
+//  Uso: GET/POST /admin/resync  (header x-api-secret)  ou boot automático
+// ═══════════════════════════════════════════════════════════════════════════════
+
+// Lista TODAS as vendas de um status num intervalo (sem filtrar por email).
+async function listAllSales(token, status, startDate, endDate) {
+  const out = [];
+  let pageNumber = 1;
+  const pageSize = 100;
+
+  while (pageNumber <= 100) {
+    const params = new URLSearchParams({
+      status, start_date: startDate, end_date: endDate,
+      page_size: String(pageSize), page_number: String(pageNumber),
+    });
+    if (KIWIFY_PRODUCT_ID) params.set('product_id', KIWIFY_PRODUCT_ID);
+
+    const res = await fetch(`${KIWIFY_BASE}/sales?${params}`, {
+      headers: {
+        'Authorization': `Bearer ${token}`,
+        'x-kiwify-account-id': KIWIFY_ACCOUNT_ID,
+      },
+    });
+
+    if (!res.ok) {
+      if (res.status === 429) { await new Promise(r => setTimeout(r, 2000)); continue; }
+      console.error(`[RESYNC] Erro ${res.status}:`, await res.text());
+      throw new Error('Erro ao listar vendas');
+    }
+
+    const data = await res.json();
+    const sales = data.data || [];
+    for (const sale of sales) out.push(sale);
+
+    if (sales.length < pageSize) break;
+    pageNumber++;
+  }
+  return out;
+}
+
+// Decide o expiresAt de uma venda paga com base na data da compra.
+function expiresFromSale(sale) {
+  const created =
+    sale.created_at || sale.approved_date || sale.order_date || sale.updated_at;
+  const base = created ? new Date(created) : new Date();
+  if (isNaN(base.getTime())) return makeExpiresAt();
+  base.setDate(base.getDate() + ACCESS_DAYS);
+  return base.toISOString();
+}
+
+let resyncRunning = false;
+let lastResync = null;
+
+async function rebuildFromKiwify({ days = 400 } = {}) {
+  if (resyncRunning) return { skipped: true, reason: 'ja_em_andamento' };
+  resyncRunning = true;
+  const summary = { active: 0, expired: 0, refunded: 0, chargedback: 0, total: 0 };
+
+  try {
+    const token = await getKiwifyToken();
+    const now = new Date();
+    const end = new Date(now);
+    const start = new Date(now);
+    start.setDate(start.getDate() - days);
+    const fmt = (d) => d.toISOString().split('T')[0] + ' 00:00:00.000';
+    const startStr = fmt(start);
+    const endStr = fmt(end);
+    const nowIso = now.toISOString();
+
+    // PAGAS: ativo se ainda dentro da janela, senão expirado.
+    const paid = await listAllSales(token, 'paid', startStr, endStr);
+    for (const sale of paid) {
+      const email = (sale.customer?.email || '').trim().toLowerCase();
+      if (!email) continue;
+      let expiresAt = expiresFromSale(sale);
+      const prevExp = usersDB[email]?.expiresAt;
+      if (prevExp && new Date(prevExp) > new Date(expiresAt)) expiresAt = prevExp;   // nao encurta extensao manual
+      const isActive = new Date(expiresAt) > now;
+      // vitalício no DB não é rebaixado
+      if (usersDB[email]?.expiresAt === '2099-12-31T23:59:59.000Z') { summary.active++; continue; }
+      usersDB[email] = {
+        status: isActive ? 'active' : 'expired',
+        customerName: sale.customer?.name || usersDB[email]?.customerName || '',
+        updatedAt: nowIso,
+        expiresAt,
+      };
+      isActive ? summary.active++ : summary.expired++;
+    }
+
+    // REEMBOLSADAS e CHARGEBACK sobrescrevem (perde acesso).
+    for (const st of ['refunded', 'chargedback']) {
+      const rows = await listAllSales(token, st, startStr, endStr);
+      for (const sale of rows) {
+        const email = (sale.customer?.email || '').trim().toLowerCase();
+        if (!email) continue;
+        if (usersDB[email]?.expiresAt === '2099-12-31T23:59:59.000Z') continue;
+        usersDB[email] = {
+          status: st,
+          customerName: sale.customer?.name || usersDB[email]?.customerName || '',
+          updatedAt: nowIso,
+          expiresAt: null,
+        };
+        st === 'refunded' ? summary.refunded++ : summary.chargedback++;
+      }
+    }
+
+    summary.total = Object.keys(usersDB).length;
+    saveDB();
+    lastResync = { at: nowIso, summary };
+    console.log(`[RESYNC] Concluído:`, JSON.stringify(summary));
+    return { ok: true, ...summary };
+  } catch (err) {
+    console.error('[RESYNC] Falhou:', err.message);
+    return { ok: false, error: err.message };
+  } finally {
+    resyncRunning = false;
+  }
+}
+
+// Boot auto-heal: se o banco acordar vazio (disco apagado), reconstrói sozinho.
+(function autoHealOnBoot() {
+  const count = Object.keys(usersDB).length;
+  if (count === 0 && KIWIFY_CLIENT_ID && KIWIFY_CLIENT_SECRET) {
+    console.log('[RESYNC] Banco vazio no boot — reconstruindo da Kiwify...');
+    rebuildFromKiwify().catch((e) => console.error('[RESYNC] boot:', e.message));
+  }
+})();
 
 // ═══════════════════════════════════════════════════════════════════════════════
 //  WEBHOOK DA KIWIFY
@@ -542,8 +675,52 @@ app.post('/admin/set-status', (req, res) => {
   res.json({ ok: true, email, status });
 });
 
+// Estende o acesso de um email por X dias (padrao 30), a partir do vencimento atual ou de hoje.
+app.post('/admin/extend', (req, res) => {
+  if (!API_SECRET || req.headers['x-api-secret'] !== API_SECRET) {
+    return res.status(401).json({ error: 'Nao autorizado' });
+  }
+  const { email } = req.body || {};
+  const days = parseInt((req.body || {}).days) || 30;
+  if (!email) return res.status(400).json({ error: 'email e obrigatorio' });
+  const key = email.trim().toLowerCase();
+  const existing = usersDB[key] || {};
+  const now = new Date();
+  const cur = existing.expiresAt ? new Date(existing.expiresAt) : null;
+  const base = cur && cur > now ? cur : now;
+  base.setDate(base.getDate() + days);
+  usersDB[key] = {
+    status: 'active',
+    customerName: existing.customerName || '',
+    updatedAt: now.toISOString(),
+    expiresAt: base.toISOString(),
+  };
+  saveDB();
+  console.log(`[ADMIN] ${key} +${days} dias -> ${base.toISOString()}`);
+  res.json({ ok: true, email: key, status: 'active', expiresAt: base.toISOString() });
+});
+
+// Reconstrói o banco inteiro a partir da Kiwify. Use depois de qualquer wipe.
+async function handleResync(req, res) {
+  if (!API_SECRET || req.headers['x-api-secret'] !== API_SECRET) {
+    return res.status(401).json({ error: 'Nao autorizado' });
+  }
+  const days = parseInt(req.query.days || (req.body && req.body.days)) || 400;
+  const result = await rebuildFromKiwify({ days });
+  const code = result.ok === false ? 500 : 200;
+  res.status(code).json(result);
+}
+app.post('/admin/resync', handleResync);
+app.get('/admin/resync', handleResync);
+
 app.get('/', (req, res) => {
-  res.json({ status: 'ok', service: 'Zeph SDR IA Auth', users: Object.keys(usersDB).length });
+  res.json({
+    status: 'ok',
+    service: 'Zeph SDR IA Auth',
+    users: Object.keys(usersDB).length,
+    lastResync,
+    resyncRunning,
+  });
 });
 
 const PORT = process.env.PORT || 3000;
