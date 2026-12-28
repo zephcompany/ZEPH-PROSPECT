@@ -379,6 +379,22 @@ async function listAllSales(token, status, startDate, endDate) {
   return out;
 }
 
+// A Kiwify recusa intervalos maiores que 90 dias: busca em janelas de 85 dias.
+async function listSalesWindowed(token, status, start, end) {
+  const fmt = (d) => d.toISOString().split('T')[0] + ' 00:00:00.000';
+  const out = [];
+  let winStart = new Date(start);
+  while (winStart < end) {
+    const winEnd = new Date(winStart);
+    winEnd.setDate(winEnd.getDate() + 85);
+    const stop = winEnd < end ? winEnd : end;
+    const rows = await listAllSales(token, status, fmt(winStart), fmt(stop));
+    for (const r of rows) out.push(r);
+    winStart = stop;
+  }
+  return out;
+}
+
 // Decide o expiresAt de uma venda paga com base na data da compra.
 function expiresFromSale(sale) {
   const created =
@@ -400,7 +416,7 @@ async function rebuildFromKiwify({ days = 400 } = {}) {
   try {
     const token = await getKiwifyToken();
     const now = new Date();
-    const end = new Date(now);
+    const end = new Date(now); end.setDate(end.getDate() + 1);
     const start = new Date(now);
     start.setDate(start.getDate() - days);
     const fmt = (d) => d.toISOString().split('T')[0] + ' 00:00:00.000';
@@ -409,7 +425,7 @@ async function rebuildFromKiwify({ days = 400 } = {}) {
     const nowIso = now.toISOString();
 
     // PAGAS: ativo se ainda dentro da janela, senão expirado.
-    const paid = await listAllSales(token, 'paid', startStr, endStr);
+    const paid = await listSalesWindowed(token, 'paid', start, end);
     for (const sale of paid) {
       const email = (sale.customer?.email || '').trim().toLowerCase();
       if (!email) continue;
@@ -430,7 +446,7 @@ async function rebuildFromKiwify({ days = 400 } = {}) {
 
     // REEMBOLSADAS e CHARGEBACK sobrescrevem (perde acesso).
     for (const st of ['refunded', 'chargedback']) {
-      const rows = await listAllSales(token, st, startStr, endStr);
+      const rows = await listSalesWindowed(token, st, start, end);
       for (const sale of rows) {
         const email = (sale.customer?.email || '').trim().toLowerCase();
         if (!email) continue;
